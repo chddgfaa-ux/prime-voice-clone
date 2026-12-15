@@ -23,9 +23,8 @@ jobs:
     timeout-minutes: 45
 
     steps:
-      # Do not use actions/checkout here. The repository currently reports
-      # "client sha1; server sha256" during Git fetch. Download its ZIP archive
-      # through the GitHub REST API instead; this avoids the Git smart protocol.
+      # Avoid Git smart-protocol checkout: this repository previously returned
+      # a SHA-1/SHA-256 object-format mismatch. Download the branch ZIP via API.
       - name: Download repository snapshot through GitHub API
         id: repo
         env:
@@ -56,42 +55,48 @@ jobs:
           set -euo pipefail
           ZIP_FILE="$(find "$SNAPSHOT_DIR" -type f -iname '*.zip' -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)"
           if [[ -z "$ZIP_FILE" ]]; then
-            echo 'No source ZIP found in the repository snapshot. Upload the Prime Voice source ZIP to main.' >&2
-            find "$SNAPSHOT_DIR" -maxdepth 3 -print | head -n 200
+            echo 'No Prime Voice source ZIP found in the repository snapshot.' >&2
+            find "$SNAPSHOT_DIR" -maxdepth 4 -print | head -n 200 >&2
             exit 1
           fi
+
           echo "Using source archive: $ZIP_FILE"
           EXTRACT_DIR="$RUNNER_TEMP/primevoice-source"
           mkdir -p "$EXTRACT_DIR"
           unzip -q "$ZIP_FILE" -d "$EXTRACT_DIR"
-          # Do not assume settings.gradle is at the archive's first project-like
-          # directory. Some source ZIPs contain wrapper folders or nested copies.
-          # The actual Android project root must contain all three: settings,
-          # gradlew, and app/.
+
+          # The uploaded v47.73 archive has settings.gradle.kts and app/,
+          # but does not contain gradlew. Detect the project root without
+          # requiring a Gradle wrapper.
           ROOT=""
-          while IFS= read -r -d '' WRAPPER; do
-            CANDIDATE="$(dirname "$WRAPPER")"
-            if [[ -d "$CANDIDATE/app" && ( -f "$CANDIDATE/settings.gradle" || -f "$CANDIDATE/settings.gradle.kts" ) ]]; then
+          while IFS= read -r -d '' SETTINGS_FILE; do
+            CANDIDATE="$(dirname "$SETTINGS_FILE")"
+            if [[ -d "$CANDIDATE/app" && \
+                  ( -f "$CANDIDATE/app/build.gradle" || -f "$CANDIDATE/app/build.gradle.kts" ) ]]; then
               ROOT="$CANDIDATE"
               break
             fi
-          done < <(find "$EXTRACT_DIR" -type f -name gradlew -print0)
+          done < <(find "$EXTRACT_DIR" -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print0)
 
           if [[ -z "$ROOT" ]]; then
-            echo 'Could not find a complete Android project in the uploaded ZIP.' >&2
-            echo 'Expected one directory containing gradlew, app/, and settings.gradle(.kts).' >&2
-            echo 'Archive contents (first 300 entries):' >&2
-            find "$EXTRACT_DIR" -maxdepth 7 -print | head -n 300 >&2
-            echo 'Detected Gradle settings files:' >&2
+            echo 'Could not identify the Android Gradle project root in the uploaded ZIP.' >&2
+            echo 'Expected one folder containing settings.gradle(.kts), app/, and app/build.gradle(.kts).' >&2
+            echo 'Detected settings files:' >&2
             find "$EXTRACT_DIR" -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print >&2
-            echo 'Detected Gradle wrappers:' >&2
-            find "$EXTRACT_DIR" -type f -name gradlew -print >&2
-            echo 'Detected app directories:' >&2
-            find "$EXTRACT_DIR" -type d -name app -print >&2
+            echo 'Detected app build files:' >&2
+            find "$EXTRACT_DIR" -type f \( -path '*/app/build.gradle' -o -path '*/app/build.gradle.kts' \) -print >&2
+            echo 'Archive contents (first 250 entries):' >&2
+            find "$EXTRACT_DIR" -maxdepth 7 -print | head -n 250 >&2
             exit 1
           fi
+
           echo "root=$ROOT" >> "$GITHUB_OUTPUT"
           echo "Project root: $ROOT"
+          if [[ -f "$ROOT/gradlew" ]]; then
+            echo 'Gradle wrapper found; this workflow will use the pinned Gradle 8.9 installation.'
+          else
+            echo 'No gradlew in source ZIP; using the pinned Gradle 8.9 installation.'
+          fi
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -99,15 +104,26 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      # Installs Gradle even when the source ZIP has no gradlew wrapper.
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Accept Android SDK licenses and install SDK 36
+      - name: Accept Android SDK licenses and install SDK packages
         shell: bash
         run: |
           set -euo pipefail
           yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0'
+          sdkmanager \
+            'platform-tools' \
+            'platforms;android-35' \
+            'platforms;android-36' \
+            'build-tools;35.0.0' \
+            'build-tools;36.0.0'
 
       - name: Verify source
         working-directory: ${{ steps.source.outputs.root }}
@@ -119,18 +135,23 @@ jobs:
           elif [[ -f scripts/verify-source.sh ]]; then
             bash scripts/verify-source.sh
           else
-            echo 'verify-source.sh not found; continuing to Gradle build.'
+            echo 'verify-source.sh not found; continuing with Gradle build.'
           fi
 
-      - name: Make Gradle wrapper executable
+      - name: Show Gradle and project configuration
         working-directory: ${{ steps.source.outputs.root }}
         shell: bash
-        run: chmod +x ./gradlew
+        run: |
+          set -euo pipefail
+          gradle --version
+          echo '--- Android Gradle Plugin declarations ---'
+          grep -RInE 'com\.android\.(application|library).*version|com\.android\.tools\.build:gradle' \
+            --include='*.gradle' --include='*.gradle.kts' . || true
 
       - name: Build Debug APK
         working-directory: ${{ steps.source.outputs.root }}
         shell: bash
-        run: ./gradlew --no-daemon --stacktrace assembleDebug
+        run: gradle --no-daemon --stacktrace assembleDebug
 
       - name: Build signed Release APK when signing secrets are configured
         working-directory: ${{ steps.source.outputs.root }}
@@ -150,7 +171,7 @@ jobs:
           printf '%s' "$PV_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
           test -s "$KEYSTORE_FILE"
           export PV_KEYSTORE_PATH="$KEYSTORE_FILE"
-          ./gradlew --no-daemon --stacktrace assembleRelease
+          gradle --no-daemon --stacktrace assembleRelease
 
       - name: Verify APK outputs
         working-directory: ${{ steps.source.outputs.root }}
