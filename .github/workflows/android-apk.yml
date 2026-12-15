@@ -2,7 +2,8 @@ name: Prime Voice APK Build
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
     paths:
       - '*.zip'
       - '**/*.zip'
@@ -18,37 +19,63 @@ concurrency:
 
 jobs:
   build:
+    name: Build Prime Voice APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
+
     steps:
-      - name: Checkout repository
+      # Explicitly check out the current main branch instead of the event SHA.
+      # This avoids the "couldn't find remote ref <sha>" failure shown in the logs.
+      - name: Checkout main branch
         uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: true
+
+      - name: Show checked-out revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Branch: $(git branch --show-current)"
+          echo "Commit: $(git rev-parse HEAD)"
+          git status --short
 
       - name: Find and extract uploaded source ZIP
         id: source
         shell: bash
         run: |
           set -euo pipefail
-          ZIP_FILE="$(find . -maxdepth 1 -type f -iname '*.zip' -printf '%T@ %p\n' | sort -nr | head -n1 | cut -d' ' -f2-)"
+
+          ZIP_FILE="$(find . -type f -iname '*.zip' -not -path './.git/*' -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)"
           if [[ -z "${ZIP_FILE}" ]]; then
-            echo 'No source ZIP found in the repository root.' >&2
+            echo 'No source ZIP found in the repository. Upload the Prime Voice source ZIP to the main branch.' >&2
             exit 1
           fi
+
           echo "Using source archive: ${ZIP_FILE}"
-          mkdir -p "$RUNNER_TEMP/primevoice-source"
-          unzip -q "$ZIP_FILE" -d "$RUNNER_TEMP/primevoice-source"
-          ROOT="$RUNNER_TEMP/primevoice-source"
-          # Handle archives that contain one wrapper directory (for example pv73_work/).
-          while [[ ! -f "$ROOT/settings.gradle" && ! -f "$ROOT/settings.gradle.kts" ]]; do
-            mapfile -t CHILDREN < <(find "$ROOT" -mindepth 1 -maxdepth 1 -type d -print)
-            FILES="$(find "$ROOT" -mindepth 1 -maxdepth 1 -type f -print -quit)"
-            if [[ -n "$FILES" || ${#CHILDREN[@]} -ne 1 ]]; then
-              echo 'Could not identify the Gradle project root inside the ZIP.' >&2
-              find "$ROOT" -maxdepth 3 -print
-              exit 1
-            fi
-            ROOT="${CHILDREN[0]}"
-          done
+          EXTRACT_DIR="$RUNNER_TEMP/primevoice-source"
+          mkdir -p "$EXTRACT_DIR"
+          unzip -q "$ZIP_FILE" -d "$EXTRACT_DIR"
+
+          SETTINGS_FILE="$(find "$EXTRACT_DIR" -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print -quit)"
+          if [[ -z "$SETTINGS_FILE" ]]; then
+            echo 'Could not find settings.gradle or settings.gradle.kts inside the uploaded ZIP.' >&2
+            echo 'ZIP contents (first 200 entries):'
+            find "$EXTRACT_DIR" -maxdepth 5 -print | head -n 200
+            exit 1
+          fi
+
+          ROOT="$(dirname "$SETTINGS_FILE")"
+          if [[ ! -f "$ROOT/gradlew" ]]; then
+            echo "Gradle wrapper not found at project root: $ROOT/gradlew" >&2
+            exit 1
+          fi
+          if [[ ! -d "$ROOT/app" ]]; then
+            echo "Android app module not found at project root: $ROOT/app" >&2
+            exit 1
+          fi
+
           echo "root=$ROOT" >> "$GITHUB_OUTPUT"
           echo "Project root: $ROOT"
 
@@ -63,9 +90,10 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Accept Android SDK licenses and install tools
+      - name: Accept Android SDK licenses and install required SDK
         shell: bash
         run: |
+          set -euo pipefail
           yes | sdkmanager --licenses >/dev/null || true
           sdkmanager 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0'
 
@@ -73,8 +101,9 @@ jobs:
         working-directory: ${{ steps.source.outputs.root }}
         shell: bash
         run: |
+          set -euo pipefail
           if [[ -x scripts/verify-source.sh ]]; then
-            scripts/verify-source.sh
+            ./scripts/verify-source.sh
           elif [[ -f scripts/verify-source.sh ]]; then
             bash scripts/verify-source.sh
           else
@@ -83,10 +112,12 @@ jobs:
 
       - name: Make Gradle wrapper executable
         working-directory: ${{ steps.source.outputs.root }}
+        shell: bash
         run: chmod +x ./gradlew
 
       - name: Build Debug APK
         working-directory: ${{ steps.source.outputs.root }}
+        shell: bash
         run: ./gradlew --no-daemon --stacktrace assembleDebug
 
       - name: Build signed Release APK when signing secrets are configured
@@ -103,16 +134,32 @@ jobs:
             echo 'Signing secrets are incomplete; skipping signed Release APK.'
             exit 0
           fi
-          printf '%s' "$PV_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/primevoice-release.jks"
-          export PV_KEYSTORE_PATH="$RUNNER_TEMP/primevoice-release.jks"
+
+          KEYSTORE_FILE="$RUNNER_TEMP/primevoice-release.jks"
+          printf '%s' "$PV_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+          test -s "$KEYSTORE_FILE"
+          export PV_KEYSTORE_PATH="$KEYSTORE_FILE"
           ./gradlew --no-daemon --stacktrace assembleRelease
 
+      - name: Verify APK outputs
+        id: apk
+        working-directory: ${{ steps.source.outputs.root }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_COUNT="$(find app/build/outputs/apk -type f -name '*.apk' 2>/dev/null | wc -l | tr -d ' ')"
+          if [[ "$APK_COUNT" -eq 0 ]]; then
+            echo 'Gradle completed but no APK files were found under app/build/outputs/apk.' >&2
+            exit 1
+          fi
+          echo "Found $APK_COUNT APK file(s):"
+          find app/build/outputs/apk -type f -name '*.apk' -print
+
       - name: Upload APK artifacts
-        if: always()
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: Prime-Voice-${{ github.run_number }}-apks
-          path: |
-            ${{ steps.source.outputs.root }}/app/build/outputs/apk/**/*.apk
+          path: ${{ steps.source.outputs.root }}/app/build/outputs/apk/**/*.apk
           if-no-files-found: error
           retention-days: 14
