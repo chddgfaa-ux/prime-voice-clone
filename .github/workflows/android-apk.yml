@@ -1,9 +1,8 @@
-name: Prime Voice APK Build
+name: Build Prime Voice APK
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
     paths:
       - '*.zip'
       - '**/*.zip'
@@ -24,58 +23,58 @@ jobs:
     timeout-minutes: 45
 
     steps:
-      # Explicitly check out the current main branch instead of the event SHA.
-      # This avoids the "couldn't find remote ref <sha>" failure shown in the logs.
-      - name: Checkout main branch
-        uses: actions/checkout@v4
-        with:
-          ref: main
-          fetch-depth: 1
-          persist-credentials: true
-
-      - name: Show checked-out revision
+      # Do not use actions/checkout here. The repository currently reports
+      # "client sha1; server sha256" during Git fetch. Download its ZIP archive
+      # through the GitHub REST API instead; this avoids the Git smart protocol.
+      - name: Download repository snapshot through GitHub API
+        id: repo
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
-          echo "Branch: $(git branch --show-current)"
-          echo "Commit: $(git rev-parse HEAD)"
-          git status --short
+          API_URL="https://api.github.com/repos/${REPOSITORY}/zipball/${REF_NAME}"
+          ARCHIVE="$RUNNER_TEMP/primevoice-repository.zip"
+          curl --fail --location --retry 3 \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "$API_URL" -o "$ARCHIVE"
+          test -s "$ARCHIVE"
+          mkdir -p "$RUNNER_TEMP/primevoice-repository"
+          unzip -q "$ARCHIVE" -d "$RUNNER_TEMP/primevoice-repository"
+          echo "snapshot=$RUNNER_TEMP/primevoice-repository" >> "$GITHUB_OUTPUT"
 
       - name: Find and extract uploaded source ZIP
         id: source
+        env:
+          SNAPSHOT_DIR: ${{ steps.repo.outputs.snapshot }}
         shell: bash
         run: |
           set -euo pipefail
-
-          ZIP_FILE="$(find . -type f -iname '*.zip' -not -path './.git/*' -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)"
-          if [[ -z "${ZIP_FILE}" ]]; then
-            echo 'No source ZIP found in the repository. Upload the Prime Voice source ZIP to the main branch.' >&2
+          ZIP_FILE="$(find "$SNAPSHOT_DIR" -type f -iname '*.zip' -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)"
+          if [[ -z "$ZIP_FILE" ]]; then
+            echo 'No source ZIP found in the repository snapshot. Upload the Prime Voice source ZIP to main.' >&2
+            find "$SNAPSHOT_DIR" -maxdepth 3 -print | head -n 200
             exit 1
           fi
-
-          echo "Using source archive: ${ZIP_FILE}"
+          echo "Using source archive: $ZIP_FILE"
           EXTRACT_DIR="$RUNNER_TEMP/primevoice-source"
           mkdir -p "$EXTRACT_DIR"
           unzip -q "$ZIP_FILE" -d "$EXTRACT_DIR"
-
           SETTINGS_FILE="$(find "$EXTRACT_DIR" -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print -quit)"
           if [[ -z "$SETTINGS_FILE" ]]; then
-            echo 'Could not find settings.gradle or settings.gradle.kts inside the uploaded ZIP.' >&2
-            echo 'ZIP contents (first 200 entries):'
+            echo 'Could not find settings.gradle or settings.gradle.kts inside the uploaded source ZIP.' >&2
             find "$EXTRACT_DIR" -maxdepth 5 -print | head -n 200
             exit 1
           fi
-
           ROOT="$(dirname "$SETTINGS_FILE")"
-          if [[ ! -f "$ROOT/gradlew" ]]; then
-            echo "Gradle wrapper not found at project root: $ROOT/gradlew" >&2
+          if [[ ! -f "$ROOT/gradlew" || ! -d "$ROOT/app" ]]; then
+            echo "Invalid Android Gradle project root: $ROOT (gradlew/app missing)." >&2
             exit 1
           fi
-          if [[ ! -d "$ROOT/app" ]]; then
-            echo "Android app module not found at project root: $ROOT/app" >&2
-            exit 1
-          fi
-
           echo "root=$ROOT" >> "$GITHUB_OUTPUT"
           echo "Project root: $ROOT"
 
@@ -84,13 +83,11 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-          cache: gradle
-          cache-dependency-path: ${{ steps.source.outputs.root }}/**/*.gradle*
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Accept Android SDK licenses and install required SDK
+      - name: Accept Android SDK licenses and install SDK 36
         shell: bash
         run: |
           set -euo pipefail
@@ -107,7 +104,7 @@ jobs:
           elif [[ -f scripts/verify-source.sh ]]; then
             bash scripts/verify-source.sh
           else
-            echo 'verify-source.sh not found; continuing with Gradle build.'
+            echo 'verify-source.sh not found; continuing to Gradle build.'
           fi
 
       - name: Make Gradle wrapper executable
@@ -134,7 +131,6 @@ jobs:
             echo 'Signing secrets are incomplete; skipping signed Release APK.'
             exit 0
           fi
-
           KEYSTORE_FILE="$RUNNER_TEMP/primevoice-release.jks"
           printf '%s' "$PV_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
           test -s "$KEYSTORE_FILE"
@@ -142,17 +138,14 @@ jobs:
           ./gradlew --no-daemon --stacktrace assembleRelease
 
       - name: Verify APK outputs
-        id: apk
         working-directory: ${{ steps.source.outputs.root }}
         shell: bash
         run: |
           set -euo pipefail
-          APK_COUNT="$(find app/build/outputs/apk -type f -name '*.apk' 2>/dev/null | wc -l | tr -d ' ')"
-          if [[ "$APK_COUNT" -eq 0 ]]; then
-            echo 'Gradle completed but no APK files were found under app/build/outputs/apk.' >&2
+          if ! find app/build/outputs/apk -type f -name '*.apk' -print -quit 2>/dev/null | grep -q .; then
+            echo 'No APK was produced under app/build/outputs/apk.' >&2
             exit 1
           fi
-          echo "Found $APK_COUNT APK file(s):"
           find app/build/outputs/apk -type f -name '*.apk' -print
 
       - name: Upload APK artifacts
