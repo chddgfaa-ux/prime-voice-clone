@@ -110,15 +110,37 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      # GitHub's Ubuntu runner already has Android SDK installed. Avoid
+      # setup-android@v3 here: its setup step attempted to resolve the legacy
+      # SDK package named 'tools', which the current repository no longer has.
+      - name: Configure preinstalled Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [[ -z "$SDK_ROOT" || ! -d "$SDK_ROOT" ]]; then
+            echo 'Android SDK is not present in ANDROID_HOME/ANDROID_SDK_ROOT.' >&2
+            exit 1
+          fi
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager -perm -u+x 2>/dev/null | sort -V | tail -n 1)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            echo "sdkmanager not found under $SDK_ROOT/cmdline-tools." >&2
+            find "$SDK_ROOT" -maxdepth 4 -type f -name sdkmanager -print >&2 || true
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "$SDKMANAGER" > "$RUNNER_TEMP/primevoice-sdkmanager-path"
+          "$SDKMANAGER" --version
 
       - name: Accept Android SDK licenses and install SDK packages
         shell: bash
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager \
+          SDKMANAGER="$(cat "$RUNNER_TEMP/primevoice-sdkmanager-path")"
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
             'platform-tools' \
             'platforms;android-35' \
             'platforms;android-36' \
