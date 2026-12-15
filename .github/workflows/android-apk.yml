@@ -1,4 +1,4 @@
-name: Build Prime Voice APK
+name: Build Ghost Mode APK
 
 on:
   push:
@@ -6,25 +6,23 @@ on:
     paths:
       - '*.zip'
       - '**/*.zip'
-      - '.github/workflows/android-apk.yml'
+      - '.github/workflows/ghost-mode-apk.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: prime-voice-apk-${{ github.ref }}
+  group: ghost-mode-apk-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build Prime Voice APK
+    name: Build Ghost Mode APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
     steps:
-      # Avoid Git smart-protocol checkout: this repository previously returned
-      # a SHA-1/SHA-256 object-format mismatch. Download the branch ZIP via API.
       - name: Download repository snapshot through GitHub API
         id: repo
         env:
@@ -34,68 +32,81 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           API_URL="https://api.github.com/repos/${REPOSITORY}/zipball/${REF_NAME}"
-          ARCHIVE="$RUNNER_TEMP/primevoice-repository.zip"
+          ARCHIVE="$RUNNER_TEMP/ghost-mode-repository.zip"
+
           curl --fail --location --retry 3 \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
             "$API_URL" -o "$ARCHIVE"
-          test -s "$ARCHIVE"
-          mkdir -p "$RUNNER_TEMP/primevoice-repository"
-          unzip -q "$ARCHIVE" -d "$RUNNER_TEMP/primevoice-repository"
-          echo "snapshot=$RUNNER_TEMP/primevoice-repository" >> "$GITHUB_OUTPUT"
 
-      - name: Find and extract uploaded source ZIP
+          test -s "$ARCHIVE"
+          mkdir -p "$RUNNER_TEMP/ghost-mode-repository"
+          unzip -q "$ARCHIVE" -d "$RUNNER_TEMP/ghost-mode-repository"
+
+          echo "snapshot=$RUNNER_TEMP/ghost-mode-repository" >> "$GITHUB_OUTPUT"
+
+      - name: Find and extract Ghost Mode source ZIP
         id: source
         env:
           SNAPSHOT_DIR: ${{ steps.repo.outputs.snapshot }}
         shell: bash
         run: |
           set -euo pipefail
-          ZIP_FILE="$(find "$SNAPSHOT_DIR" -type f -iname '*.zip' -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)"
+
+          ZIP_FILE="$(
+            find "$SNAPSHOT_DIR" -type f \
+              -iname 'Ghost-Mode-*.zip' \
+              -printf '%T@ %p\n' |
+            sort -nr |
+            head -n 1 |
+            cut -d' ' -f2-
+          )"
+
           if [[ -z "$ZIP_FILE" ]]; then
-            echo 'No Prime Voice source ZIP found in the repository snapshot.' >&2
+            echo 'No Ghost-Mode-*.zip source archive found.' >&2
             find "$SNAPSHOT_DIR" -maxdepth 4 -print | head -n 200 >&2
             exit 1
           fi
 
           echo "Using source archive: $ZIP_FILE"
-          EXTRACT_DIR="$RUNNER_TEMP/primevoice-source"
+
+          EXTRACT_DIR="$RUNNER_TEMP/ghost-mode-source"
           mkdir -p "$EXTRACT_DIR"
           unzip -q "$ZIP_FILE" -d "$EXTRACT_DIR"
 
-          # The uploaded v47.73 archive has settings.gradle.kts and app/,
-          # but does not contain gradlew. Detect the project root without
-          # requiring a Gradle wrapper.
           ROOT=""
+
           while IFS= read -r -d '' SETTINGS_FILE; do
             CANDIDATE="$(dirname "$SETTINGS_FILE")"
+
             if [[ -d "$CANDIDATE/app" && \
-                  ( -f "$CANDIDATE/app/build.gradle" || -f "$CANDIDATE/app/build.gradle.kts" ) ]]; then
+                  ( -f "$CANDIDATE/app/build.gradle" || \
+                    -f "$CANDIDATE/app/build.gradle.kts" ) ]]; then
               ROOT="$CANDIDATE"
               break
             fi
-          done < <(find "$EXTRACT_DIR" -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print0)
+          done < <(
+            find "$EXTRACT_DIR" -type f \
+              \( -name settings.gradle -o -name settings.gradle.kts \) \
+              -print0
+          )
 
           if [[ -z "$ROOT" ]]; then
-            echo 'Could not identify the Android Gradle project root in the uploaded ZIP.' >&2
-            echo 'Expected one folder containing settings.gradle(.kts), app/, and app/build.gradle(.kts).' >&2
-            echo 'Detected settings files:' >&2
-            find "$EXTRACT_DIR" -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print >&2
-            echo 'Detected app build files:' >&2
-            find "$EXTRACT_DIR" -type f \( -path '*/app/build.gradle' -o -path '*/app/build.gradle.kts' \) -print >&2
-            echo 'Archive contents (first 250 entries):' >&2
+            echo 'Could not identify Android Gradle project root.' >&2
             find "$EXTRACT_DIR" -maxdepth 7 -print | head -n 250 >&2
             exit 1
           fi
 
           echo "root=$ROOT" >> "$GITHUB_OUTPUT"
           echo "Project root: $ROOT"
+
           if [[ -f "$ROOT/gradlew" ]]; then
-            echo 'Gradle wrapper found; this workflow will use the pinned Gradle 8.9 installation.'
+            echo 'Gradle wrapper found.'
           else
-            echo 'No gradlew in source ZIP; using the pinned Gradle 8.9 installation.'
+            echo 'No Gradle wrapper; using installed Gradle 8.9.'
           fi
 
       - name: Set up JDK 17
@@ -104,42 +115,51 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # Installs Gradle even when the source ZIP has no gradlew wrapper.
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      # GitHub's Ubuntu runner already has Android SDK installed. Avoid
-      # setup-android@v3 here: its setup step attempted to resolve the legacy
-      # SDK package named 'tools', which the current repository no longer has.
       - name: Configure preinstalled Android SDK
         shell: bash
         run: |
           set -euo pipefail
+
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+
           if [[ -z "$SDK_ROOT" || ! -d "$SDK_ROOT" ]]; then
-            echo 'Android SDK is not present in ANDROID_HOME/ANDROID_SDK_ROOT.' >&2
+            echo 'Android SDK not found.' >&2
             exit 1
           fi
-          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager -perm -u+x 2>/dev/null | sort -V | tail -n 1)"
+
+          SDKMANAGER="$(
+            find "$SDK_ROOT/cmdline-tools" \
+              -type f -name sdkmanager -perm -u+x 2>/dev/null |
+            sort -V | tail -n 1
+          )"
+
           if [[ -z "$SDKMANAGER" ]]; then
-            echo "sdkmanager not found under $SDK_ROOT/cmdline-tools." >&2
-            find "$SDK_ROOT" -maxdepth 4 -type f -name sdkmanager -print >&2 || true
+            echo 'sdkmanager not found.' >&2
             exit 1
           fi
+
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
-          echo "$SDKMANAGER" > "$RUNNER_TEMP/primevoice-sdkmanager-path"
+          echo "$SDKMANAGER" > "$RUNNER_TEMP/ghost-mode-sdkmanager-path"
+
           "$SDKMANAGER" --version
 
       - name: Accept Android SDK licenses and install SDK packages
         shell: bash
         run: |
           set -euo pipefail
-          SDKMANAGER="$(cat "$RUNNER_TEMP/primevoice-sdkmanager-path")"
-          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+
+          SDKMANAGER="$(cat "$RUNNER_TEMP/ghost-mode-sdkmanager-path")"
+
+          yes | "$SDKMANAGER" \
+            --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+
           "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
             'platform-tools' \
             'platforms;android-35' \
@@ -147,33 +167,65 @@ jobs:
             'build-tools;35.0.0' \
             'build-tools;36.0.0'
 
-      - name: Verify source
+      - name: Verify Ghost Mode source
         working-directory: ${{ steps.source.outputs.root }}
         shell: bash
         run: |
           set -euo pipefail
+
           if [[ -x scripts/verify-source.sh ]]; then
             ./scripts/verify-source.sh
           elif [[ -f scripts/verify-source.sh ]]; then
             bash scripts/verify-source.sh
+          elif [[ -f verify-source.sh ]]; then
+            bash verify-source.sh
           else
-            echo 'verify-source.sh not found; continuing with Gradle build.'
+            echo 'Source verifier not found; continuing to Gradle build.'
           fi
 
-      - name: Show Gradle and project configuration
+      - name: Check application identity
         working-directory: ${{ steps.source.outputs.root }}
         shell: bash
         run: |
           set -euo pipefail
-          gradle --version
-          echo '--- Android Gradle Plugin declarations ---'
-          grep -RInE 'com\.android\.(application|library).*version|com\.android\.tools\.build:gradle' \
-            --include='*.gradle' --include='*.gradle.kts' . || true
 
-      - name: Build Debug APK
+          echo '--- Application identity declarations ---'
+
+          grep -RInE \
+            'applicationId|namespace|Ghost Mode|ghost\.mode' \
+            app/build.gradle app/build.gradle.kts \
+            app/src/main/AndroidManifest.xml \
+            app/src/main/res/values \
+            2>/dev/null || true
+
+          if ! grep -Rqs 'com.ghostmode.app' \
+            app/build.gradle app/build.gradle.kts \
+            app/src/main/AndroidManifest.xml 2>/dev/null; then
+            echo 'WARNING: com.ghostmode.app was not found in the usual app identity files.'
+            echo 'Check the final APK package identity before installing.'
+          fi
+
+      - name: Show Gradle configuration
         working-directory: ${{ steps.source.outputs.root }}
         shell: bash
-        run: gradle --no-daemon --stacktrace assembleDebug
+        run: |
+          set -euo pipefail
+
+          gradle --version
+
+          echo '--- Android Gradle Plugin declarations ---'
+
+          grep -RInE \
+            'com\.android\.(application|library).*version|com\.android\.tools\.build:gradle' \
+            --include='*.gradle' \
+            --include='*.gradle.kts' . || true
+
+      - name: Build Ghost Mode Debug APK
+        working-directory: ${{ steps.source.outputs.root }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --stacktrace assembleDebug
 
       - name: Build signed Release APK when signing secrets are configured
         working-directory: ${{ steps.source.outputs.root }}
@@ -185,14 +237,24 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -z "$PV_KEYSTORE_BASE64" || -z "$PV_KEYSTORE_PASSWORD" || -z "$PV_KEY_ALIAS" || -z "$PV_KEY_PASSWORD" ]]; then
-            echo 'Signing secrets are incomplete; skipping signed Release APK.'
+
+          if [[ -z "$PV_KEYSTORE_BASE64" || \
+                -z "$PV_KEYSTORE_PASSWORD" || \
+                -z "$PV_KEY_ALIAS" || \
+                -z "$PV_KEY_PASSWORD" ]]; then
+            echo 'Signing secrets incomplete; skipping signed Release APK.'
             exit 0
           fi
-          KEYSTORE_FILE="$RUNNER_TEMP/primevoice-release.jks"
-          printf '%s' "$PV_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+
+          KEYSTORE_FILE="$RUNNER_TEMP/ghost-mode-release.jks"
+
+          printf '%s' "$PV_KEYSTORE_BASE64" |
+            base64 --decode > "$KEYSTORE_FILE"
+
           test -s "$KEYSTORE_FILE"
+
           export PV_KEYSTORE_PATH="$KEYSTORE_FILE"
+
           gradle --no-daemon --stacktrace assembleRelease
 
       - name: Verify APK outputs
@@ -200,17 +262,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if ! find app/build/outputs/apk -type f -name '*.apk' -print -quit 2>/dev/null | grep -q .; then
-            echo 'No APK was produced under app/build/outputs/apk.' >&2
+
+          if ! find app/build/outputs/apk \
+            -type f -name '*.apk' -print -quit 2>/dev/null | grep -q .; then
+            echo 'No APK was produced.' >&2
             exit 1
           fi
+
+          echo '--- APK files ---'
           find app/build/outputs/apk -type f -name '*.apk' -print
 
-      - name: Upload APK artifacts
+      - name: Upload Ghost Mode APK artifacts
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: Prime-Voice-${{ github.run_number }}-apks
+          name: Ghost-Mode-${{ github.run_number }}-apks
           path: ${{ steps.source.outputs.root }}/app/build/outputs/apk/**/*.apk
           if-no-files-found: error
           retention-days: 14
