@@ -64,15 +64,30 @@ jobs:
           EXTRACT_DIR="$RUNNER_TEMP/primevoice-source"
           mkdir -p "$EXTRACT_DIR"
           unzip -q "$ZIP_FILE" -d "$EXTRACT_DIR"
-          SETTINGS_FILE="$(find "$EXTRACT_DIR" -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print -quit)"
-          if [[ -z "$SETTINGS_FILE" ]]; then
-            echo 'Could not find settings.gradle or settings.gradle.kts inside the uploaded source ZIP.' >&2
-            find "$EXTRACT_DIR" -maxdepth 5 -print | head -n 200
-            exit 1
-          fi
-          ROOT="$(dirname "$SETTINGS_FILE")"
-          if [[ ! -f "$ROOT/gradlew" || ! -d "$ROOT/app" ]]; then
-            echo "Invalid Android Gradle project root: $ROOT (gradlew/app missing)." >&2
+          # Do not assume settings.gradle is at the archive's first project-like
+          # directory. Some source ZIPs contain wrapper folders or nested copies.
+          # The actual Android project root must contain all three: settings,
+          # gradlew, and app/.
+          ROOT=""
+          while IFS= read -r -d '' WRAPPER; do
+            CANDIDATE="$(dirname "$WRAPPER")"
+            if [[ -d "$CANDIDATE/app" && ( -f "$CANDIDATE/settings.gradle" || -f "$CANDIDATE/settings.gradle.kts" ) ]]; then
+              ROOT="$CANDIDATE"
+              break
+            fi
+          done < <(find "$EXTRACT_DIR" -type f -name gradlew -print0)
+
+          if [[ -z "$ROOT" ]]; then
+            echo 'Could not find a complete Android project in the uploaded ZIP.' >&2
+            echo 'Expected one directory containing gradlew, app/, and settings.gradle(.kts).' >&2
+            echo 'Archive contents (first 300 entries):' >&2
+            find "$EXTRACT_DIR" -maxdepth 7 -print | head -n 300 >&2
+            echo 'Detected Gradle settings files:' >&2
+            find "$EXTRACT_DIR" -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print >&2
+            echo 'Detected Gradle wrappers:' >&2
+            find "$EXTRACT_DIR" -type f -name gradlew -print >&2
+            echo 'Detected app directories:' >&2
+            find "$EXTRACT_DIR" -type d -name app -print >&2
             exit 1
           fi
           echo "root=$ROOT" >> "$GITHUB_OUTPUT"
