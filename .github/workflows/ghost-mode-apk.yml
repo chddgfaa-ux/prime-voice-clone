@@ -32,20 +32,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           API_URL="https://api.github.com/repos/${REPOSITORY}/zipball/${REF_NAME}"
           ARCHIVE="$RUNNER_TEMP/ghost-mode-repository.zip"
-
           curl --fail --location --retry 3 \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
             "$API_URL" -o "$ARCHIVE"
-
           test -s "$ARCHIVE"
           mkdir -p "$RUNNER_TEMP/ghost-mode-repository"
           unzip -q "$ARCHIVE" -d "$RUNNER_TEMP/ghost-mode-repository"
-
           echo "snapshot=$RUNNER_TEMP/ghost-mode-repository" >> "$GITHUB_OUTPUT"
 
       - name: Find and extract Ghost Mode source ZIP
@@ -55,59 +51,63 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
-          ZIP_FILE="$(
-            find "$SNAPSHOT_DIR" -type f \
-              -iname 'Ghost-Mode-*.zip' \
-              -printf '%T@ %p\n' |
-            sort -nr |
-            head -n 1 |
-            cut -d' ' -f2-
+          ZIP_FILE="$(python3 - "$SNAPSHOT_DIR" <<'PY'
+          import pathlib, re, sys, zipfile
+          snapshot = pathlib.Path(sys.argv[1])
+          candidates = []
+          for archive in snapshot.rglob("*"):
+              if not archive.is_file() or not archive.name.lower().startswith("ghost-mode-") or archive.suffix.lower() != ".zip":
+                  continue
+              try:
+                  with zipfile.ZipFile(archive) as z:
+                      names = set(z.namelist())
+                      for gradle_path in sorted(n for n in names if n.endswith("app/build.gradle.kts")):
+                          prefix = gradle_path[:-len("app/build.gradle.kts")]
+                          if prefix + "settings.gradle.kts" not in names and prefix + "settings.gradle" not in names:
+                              continue
+                          text = z.read(gradle_path).decode("utf-8", "replace")
+                          if 'applicationId = "com.ghostmode.app"' not in text:
+                              continue
+                          match = re.search(r"(?m)^\s*versionCode\s*=\s*(\d+)", text)
+                          if not match:
+                              continue
+                          candidates.append((int(match.group(1)), archive.name, str(archive)))
+                          break
+              except (OSError, zipfile.BadZipFile):
+                  continue
+          if not candidates:
+              raise SystemExit("No valid Ghost-Mode ZIP containing a Ghost Mode Gradle project was found.")
+          version, name, path = max(candidates, key=lambda item: (item[0], item[1]))
+          print(f"Using highest versionCode source archive: {name} (versionCode={version})", file=sys.stderr)
+          print(path)
+          PY
           )"
-
           if [[ -z "$ZIP_FILE" ]]; then
-            echo 'No Ghost-Mode-*.zip source archive found.' >&2
+            echo 'No valid Ghost-Mode-*.zip source archive found.' >&2
             find "$SNAPSHOT_DIR" -maxdepth 4 -print | head -n 200 >&2
             exit 1
           fi
-
           echo "Using source archive: $ZIP_FILE"
-
           EXTRACT_DIR="$RUNNER_TEMP/ghost-mode-source"
           mkdir -p "$EXTRACT_DIR"
           unzip -q "$ZIP_FILE" -d "$EXTRACT_DIR"
-
           ROOT=""
-
           while IFS= read -r -d '' SETTINGS_FILE; do
             CANDIDATE="$(dirname "$SETTINGS_FILE")"
-
             if [[ -d "$CANDIDATE/app" && \
-                  ( -f "$CANDIDATE/app/build.gradle" || \
-                    -f "$CANDIDATE/app/build.gradle.kts" ) ]]; then
+                  ( -f "$CANDIDATE/app/build.gradle" || -f "$CANDIDATE/app/build.gradle.kts" ) ]]; then
               ROOT="$CANDIDATE"
               break
             fi
-          done < <(
-            find "$EXTRACT_DIR" -type f \
-              \( -name settings.gradle -o -name settings.gradle.kts \) \
-              -print0
-          )
-
+          done < <(find "$EXTRACT_DIR" -type f \
+            \( -name settings.gradle -o -name settings.gradle.kts \) -print0)
           if [[ -z "$ROOT" ]]; then
             echo 'Could not identify Android Gradle project root.' >&2
             find "$EXTRACT_DIR" -maxdepth 7 -print | head -n 250 >&2
             exit 1
           fi
-
           echo "root=$ROOT" >> "$GITHUB_OUTPUT"
           echo "Project root: $ROOT"
-
-          if [[ -f "$ROOT/gradlew" ]]; then
-            echo 'Gradle wrapper found.'
-          else
-            echo 'No Gradle wrapper; using installed Gradle 8.9.'
-          fi
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -124,111 +124,51 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-
           if [[ -z "$SDK_ROOT" || ! -d "$SDK_ROOT" ]]; then
             echo 'Android SDK not found.' >&2
             exit 1
           fi
-
-          SDKMANAGER="$(
-            find "$SDK_ROOT/cmdline-tools" \
-              -type f -name sdkmanager -perm -u+x 2>/dev/null |
-            sort -V | tail -n 1
-          )"
-
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager -perm -u+x 2>/dev/null | sort -V | tail -n 1)"
           if [[ -z "$SDKMANAGER" ]]; then
             echo 'sdkmanager not found.' >&2
             exit 1
           fi
-
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
           echo "$SDKMANAGER" > "$RUNNER_TEMP/ghost-mode-sdkmanager-path"
 
-          "$SDKMANAGER" --version
-
       - name: Accept Android SDK licenses and install SDK packages
         shell: bash
         run: |
           set -euo pipefail
-
           SDKMANAGER="$(cat "$RUNNER_TEMP/ghost-mode-sdkmanager-path")"
-
-          yes | "$SDKMANAGER" \
-            --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
-
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
           "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
-            'platform-tools' \
-            'platforms;android-35' \
-            'platforms;android-36' \
-            'build-tools;35.0.0' \
-            'build-tools;36.0.0'
+            'platform-tools' 'platforms;android-35' 'platforms;android-36' \
+            'build-tools;35.0.0' 'build-tools;36.0.0'
 
       - name: Verify Ghost Mode source
         working-directory: ${{ steps.source.outputs.root }}
         shell: bash
         run: |
           set -euo pipefail
+          bash scripts/verify-source.sh
 
-          if [[ -x scripts/verify-source.sh ]]; then
-            ./scripts/verify-source.sh
-          elif [[ -f scripts/verify-source.sh ]]; then
-            bash scripts/verify-source.sh
-          elif [[ -f verify-source.sh ]]; then
-            bash verify-source.sh
-          else
-            echo 'Source verifier not found; continuing to Gradle build.'
-          fi
-
-      - name: Check application identity
+      - name: Verify APK identity configuration
         working-directory: ${{ steps.source.outputs.root }}
         shell: bash
         run: |
           set -euo pipefail
-
-          echo '--- Application identity declarations ---'
-
-          grep -RInE \
-            'applicationId|namespace|Ghost Mode|ghost\.mode' \
-            app/build.gradle app/build.gradle.kts \
-            app/src/main/AndroidManifest.xml \
-            app/src/main/res/values \
-            2>/dev/null || true
-
-          if ! grep -Rqs 'com.ghostmode.app' \
-            app/build.gradle app/build.gradle.kts \
-            app/src/main/AndroidManifest.xml 2>/dev/null; then
-            echo 'WARNING: com.ghostmode.app was not found in the usual app identity files.'
-            echo 'Check the final APK package identity before installing.'
-          fi
+          grep -q 'applicationId = "com.ghostmode.app"' app/build.gradle.kts
+          grep -q 'android:label="Ghost Mode"' app/src/main/AndroidManifest.xml
 
       - name: Show Gradle configuration
         working-directory: ${{ steps.source.outputs.root }}
-        shell: bash
-        run: |
-          set -euo pipefail
+        run: gradle --version
 
-          gradle --version
-
-          echo '--- Android Gradle Plugin declarations ---'
-
-          grep -RInE \
-            'com\.android\.(application|library).*version|com\.android\.tools\.build:gradle' \
-            --include='*.gradle' \
-            --include='*.gradle.kts' . || true
-
-      - name: Build Ghost Mode Debug APK
-        working-directory: ${{ steps.source.outputs.root }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          gradle --no-daemon --stacktrace assembleDebug
-
-      - name: Build signed Release APK when signing secrets are configured
-        working-directory: ${{ steps.source.outputs.root }}
+      - name: Configure required Release signing key from PV_* secrets
         env:
           PV_KEYSTORE_BASE64: ${{ secrets.PV_KEYSTORE_BASE64 }}
           PV_KEYSTORE_PASSWORD: ${{ secrets.PV_KEYSTORE_PASSWORD }}
@@ -237,46 +177,42 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
-          if [[ -z "$PV_KEYSTORE_BASE64" || \
-                -z "$PV_KEYSTORE_PASSWORD" || \
-                -z "$PV_KEY_ALIAS" || \
-                -z "$PV_KEY_PASSWORD" ]]; then
-            echo 'Signing secrets incomplete; skipping signed Release APK.'
-            exit 0
-          fi
-
+          test -n "$PV_KEYSTORE_BASE64" || { echo 'Missing PV_KEYSTORE_BASE64' >&2; exit 1; }
+          test -n "$PV_KEYSTORE_PASSWORD" || { echo 'Missing PV_KEYSTORE_PASSWORD' >&2; exit 1; }
+          test -n "$PV_KEY_ALIAS" || { echo 'Missing PV_KEY_ALIAS' >&2; exit 1; }
+          test -n "$PV_KEY_PASSWORD" || { echo 'Missing PV_KEY_PASSWORD' >&2; exit 1; }
           KEYSTORE_FILE="$RUNNER_TEMP/ghost-mode-release.jks"
-
-          printf '%s' "$PV_KEYSTORE_BASE64" |
-            base64 --decode > "$KEYSTORE_FILE"
-
+          printf '%s' "$PV_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
           test -s "$KEYSTORE_FILE"
+          keytool -list -keystore "$KEYSTORE_FILE" -storepass "$PV_KEYSTORE_PASSWORD" -alias "$PV_KEY_ALIAS" >/dev/null
+          echo "PV_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+          echo "Release signing key validated."
 
-          export PV_KEYSTORE_PATH="$KEYSTORE_FILE"
+      - name: Build signed Ghost Mode Release APK (memory-capped Gradle/D8)
+        working-directory: ${{ steps.source.outputs.root }}
+        env:
+          PV_KEYSTORE_PASSWORD: ${{ secrets.PV_KEYSTORE_PASSWORD }}
+          PV_KEY_ALIAS: ${{ secrets.PV_KEY_ALIAS }}
+          PV_KEY_PASSWORD: ${{ secrets.PV_KEY_PASSWORD }}
+        run: gradle --no-daemon --max-workers=2 --stacktrace :app:assembleRelease
 
-          gradle --no-daemon --stacktrace assembleRelease
+      # Refusing to build an update-incompatible Debug APK. The deliverable is
+      # the PV_*-signed Release APK only, so Android can update installs signed
+      # with the same persistent keystore.
 
       - name: Verify APK outputs
         working-directory: ${{ steps.source.outputs.root }}
         shell: bash
         run: |
           set -euo pipefail
-
-          if ! find app/build/outputs/apk \
-            -type f -name '*.apk' -print -quit 2>/dev/null | grep -q .; then
-            echo 'No APK was produced.' >&2
-            exit 1
-          fi
-
-          echo '--- APK files ---'
           find app/build/outputs/apk -type f -name '*.apk' -print
+          test -f app/build/outputs/apk/release/app-release.apk
 
       - name: Upload Ghost Mode APK artifacts
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: Ghost-Mode-${{ github.run_number }}-apks
-          path: ${{ steps.source.outputs.root }}/app/build/outputs/apk/**/*.apk
+          path: ${{ steps.source.outputs.root }}/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
           retention-days: 14
